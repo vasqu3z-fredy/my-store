@@ -7,9 +7,40 @@ use Illuminate\Support\Facades\Validator;
 use App\Models\User as UserModel;
 use Illuminate\Support\Facades\Hash;
 use App\Services\JWTService;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Http;
+use App\Models\Session;
+use App\Services\WebHookService;
+       
  
 class UserController extends Controller
 {
+   private function getGeolocation($ipAddress){
+        try{
+           $response = Http::timeout(5)->get("https://api.ipquery.io/{$ipAddress}");
+ 
+           if($response->successful()){
+            $data = $response->json();
+            return [
+                'country' => $data['location']['country'] ?? null,
+                'city' => $data['location']['city'] ?? null,
+                'latitude' => $data['location']['latitude'] ?? null,
+                'longitude' => $data['location']['longitude'] ?? null
+            ];
+           }
+        }
+        catch(\Exception $e){
+            Log::warning('Error al obtener la geolocalizacion: ' . $e->getMessage());
+        }
+ 
+        /* return [
+            'country' => null,
+            'city' => null,
+            'latitude' => null,
+            'longitude' => null
+        ]; */
+    } 
+
     public function register(Request $request){
         // Validar los datos de entrada
         $validator = Validator::make($request->all(),[
@@ -17,7 +48,8 @@ class UserController extends Controller
             'lastname' => 'required|string|max:100|min:3',
             'email' => 'required|email|max:100|unique:users',
             'password' => 'required|string|min:8|confirmed',
-            'role'=>'sometimes|in:manager,user'
+            'role'=>'sometimes|in:manager,user',
+            'ip_public'=>'required|ip'
         ]);
  
         if ($validator->fails()){
@@ -38,6 +70,19 @@ class UserController extends Controller
                 'login_attempts' => 0,
             ]);
  
+            //enviar webhook de bienvenida
+            $webHookService = new WebHookService();
+            $webHookService->sendWelcomeEmail([
+                'type'=>'welcome_new_user',
+                'user'=>[
+                    'name' => $request->name,
+                    'lastname' => $request->lastname,
+                    'email' => $request->email
+                ]
+
+            ]);
+
+            //retorno de exito 
             return response()->json([
                 'status' => 'success',
                 'message' => 'User created successfully',
@@ -105,6 +150,20 @@ class UserController extends Controller
             $user->last_login = now();
             $user->save();
  
+            //Registrar sesion con localizacion
+            $ipAddress = $request->ip_public;
+            $geoData = $this->getGeolocation($ipAddress);
+            //Registrar en la base de datos la sesion en la tabla sessions (no implementado aqui)
+            Session::create([
+                'user_id' => $user->id,
+                'ip_address' => $ipAddress,
+                'country' => $geoData['country'] ?? null,
+                'city' => $geoData['city'] ?? null,
+                'latitude' => $geoData['latitude'] ?? null,
+                'longitude' => $geoData['longitude'] ?? null,
+                'login_at' => now()
+            ]);
+
             //Generar token jwt
             $tokenPayload= [
                 'user_id'=>$user->id,
@@ -114,12 +173,74 @@ class UserController extends Controller
 
             $tokens=$jwtService->generateTokenPair($tokenPayload);
 
+            //enviar webhook de session de login
+            $webHookService = new WebHookService();
+            $webHookService->sendLogginSession([
+                'type'=>'login_session',
+                'user'=>[
+                    'name' => $user->name,
+                    'lastname' => $user->lastname,
+                    'email' => $user->email
+                ],
+                'geolocation'=>[
+                    'country'=>$geoData['country'] ?? 'Unknown',
+                    'city'=>$geoData['city'] ?? 'Unknown',
+                ]
+            ]);
+
             return response()->json([
                 'status' => 'success',
                 'message' => 'Login successful',
-                'data' => $tokens
+                'data' => $tokens,
+                'geodata' => $geoData
             ], 200);
 
+        } catch (\Exception $e){
+            return response()->json([
+                'status' => 'database_error',
+                'message' => $e->getMessage()
+            ], 500);
+        }
+    }
+
+
+    public function getUserById(Request $request, $id){
+        try{
+            //buscar el usuario por id
+            $user = UserModel::with('sessions')->find($id);
+            //se verifica que exista el usuario
+            if (!$user){
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'User not found'
+                ], 404);
+            }
+            //retorno de la informacion del usuario
+            return response()->json([
+                'status' => 'success',
+                'data' => [
+                    'id' => $user->id,
+                    'name' => $user->name,
+                    'lastname' => $user->lastname,
+                    'email' => $user->email,
+                    'role' => $user->role,
+                    'is_active' => $user->is_active,
+                    'created_at' => $user->created_at,
+                    'updated_at' => $user->updated_at,
+                    'session'=>$user->sessions->map(function($session){
+                        return [
+                            'id'=>$session->id,
+                            'ip_address'=>$session->ip_address,
+                            'country'=>$session->country,
+                            'city'=>$session->city,
+                            'latitude'=>$session->latitude,
+                            'longitude'=>$session->longitude,
+                            'login_at'=>$session->login_at,
+                            'logout_at'=>$session->logout_at
+                        ];
+                    })
+                ]
+            ], 200);
         } catch (\Exception $e){
             return response()->json([
                 'status' => 'database_error',

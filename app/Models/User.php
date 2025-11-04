@@ -48,4 +48,9 @@ class User extends Authenticatable
             'password' => 'hashed',
         ];
     }
+
+    //funcion para obtener 
+    public function sessions(){
+        return $this->hasMany(Session::class, 'user_id');
+    }
 }
